@@ -53,7 +53,7 @@ class Widget:
     def draw(s, img, hot):
         x, y, w, h = s.x, s.y, s.w, s.h
         roi = img[y:y + h, x:x + w]
-        roi[:] = (roi * 0.28).astype(np.uint8)
+        roi[:] = cv2.convertScaleAbs(roi, alpha=0.28)
         c = MG if hot else CY
         cv2.rectangle(img, (x, y), (x + w, y + h), c, 1)
         cv2.rectangle(img, (x, y), (x + w, y + TH), c, -1)
@@ -69,8 +69,10 @@ class Widget:
 
 class SysW(Widget):
     def body(s, img, x, y, w, h):
-        cpu, ram = psutil.cpu_percent(), psutil.virtual_memory().percent
-        disk = psutil.disk_usage("C:\\").percent
+        if time.time() - getattr(s, "ct", 0) > 1:
+            s.ct = time.time()
+            s.vals = (psutil.cpu_percent(), psutil.virtual_memory().percent, psutil.disk_usage("C:\\").percent)
+        cpu, ram, disk = s.vals
         for i, (n, v) in enumerate([("CPU", cpu), ("RAM", ram), ("DISK", disk)]):
             yy = y + 28 + i * 38
             txt(img, f"{n}", x + 14, yy, 0.5)
@@ -344,45 +346,134 @@ class NoteW(Widget):
             s.text += chr(k)
 
 
-MODEL_URL = ("https://storage.googleapis.com/mediapipe-models/hand_landmarker/"
-             "hand_landmarker/float16/1/hand_landmarker.task")
-MODEL = os.path.join(os.path.dirname(os.path.abspath(__file__)), "hand_landmarker.task")
+HAND_URL = ("https://storage.googleapis.com/mediapipe-models/hand_landmarker/"
+            "hand_landmarker/float16/1/hand_landmarker.task")
+FACE_URL = ("https://storage.googleapis.com/mediapipe-models/face_detector/"
+            "blaze_face_short_range/float16/1/blaze_face_short_range.tflite")
+HERE = os.path.dirname(os.path.abspath(__file__))
+HAND_MODEL = os.path.join(HERE, "hand_landmarker.task")
+FACE_MODEL = os.path.join(HERE, "blaze_face_short_range.tflite")
 CONN = [(0, 1), (1, 2), (2, 3), (3, 4), (0, 5), (5, 6), (6, 7), (7, 8), (5, 9), (9, 10), (10, 11), (11, 12),
         (9, 13), (13, 14), (14, 15), (15, 16), (13, 17), (17, 18), (18, 19), (19, 20), (0, 17)]
+TIPS = {4: "THUMB", 8: "INDEX", 12: "MIDDLE", 16: "RING", 20: "PINKY"}
 
 
-class Tracker:
-    """Hand tracking with the MediaPipe Tasks API (works on old and new mediapipe)."""
+def get_model(path, url, required):
+    if os.path.exists(path): return path
+    print(f"Downloading {os.path.basename(path)} (one time)...")
+    try:
+        urllib.request.urlretrieve(url, path)
+        return path
+    except Exception as e:
+        if required:
+            raise SystemExit(f"Could not download the model: {e}\nDownload it manually from:\n{url}\n"
+                             f"and put it next to cyber_hud.py as {os.path.basename(path)}")
+        print("Face model download failed, face tracking is off:", e)
+        return None
+
+
+class Vision(threading.Thread):
+    """Runs hand + face detection in the background so the UI stays smooth."""
 
     def __init__(s):
-        if not os.path.exists(MODEL):
-            print("Downloading hand model (one time, ~8MB)...")
+        super().__init__(daemon=True)
+        B, V = mp.tasks.BaseOptions, mp.tasks.vision
+        hp, fp = get_model(HAND_MODEL, HAND_URL, True), get_model(FACE_MODEL, FACE_URL, False)
+        with open(hp, "rb") as fh: hb = fh.read()
+        s.hl = V.HandLandmarker.create_from_options(V.HandLandmarkerOptions(
+            base_options=B(model_asset_buffer=hb), running_mode=V.RunningMode.VIDEO, num_hands=1,
+            min_hand_detection_confidence=0.6, min_hand_presence_confidence=0.6, min_tracking_confidence=0.6))
+        s.fd = None
+        if fp:
             try:
-                urllib.request.urlretrieve(MODEL_URL, MODEL)
+                with open(fp, "rb") as fh: fb = fh.read()
+                s.fd = V.FaceDetector.create_from_options(V.FaceDetectorOptions(
+                    base_options=B(model_asset_buffer=fb), running_mode=V.RunningMode.VIDEO,
+                    min_detection_confidence=0.5))
             except Exception as e:
-                raise SystemExit(f"Could not download the model: {e}\nDownload it manually from:\n{MODEL_URL}\n"
-                                 f"and put it next to cyber_hud.py as hand_landmarker.task")
-        from mediapipe.tasks.python import BaseOptions
-        from mediapipe.tasks.python import vision
-        with open(MODEL, "rb") as fh: buf = fh.read()
-        opts = vision.HandLandmarkerOptions(
-            base_options=BaseOptions(model_asset_buffer=buf), running_mode=vision.RunningMode.VIDEO,
-            num_hands=1, min_hand_detection_confidence=0.6,
-            min_hand_presence_confidence=0.6, min_tracking_confidence=0.6)
-        s.lm, s.ts = vision.HandLandmarker.create_from_options(opts), 0
+                print("Face detector failed, face tracking is off:", e)
+        s.frame, s.ev, s.ts, s.alive = None, threading.Event(), 0, True
+        s.hand, s.faces = None, []
 
-    def process(s, bgr):
-        img = mp.Image(image_format=mp.ImageFormat.SRGB, data=cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB))
-        s.ts = max(s.ts + 1, int(time.time() * 1000))
-        r = s.lm.detect_for_video(img, s.ts)
-        return r.hand_landmarks[0] if r.hand_landmarks else None
+    def submit(s, small):
+        s.frame = small
+        s.ev.set()
+
+    def run(s):
+        while s.alive:
+            s.ev.wait(1)
+            s.ev.clear()
+            fr, s.frame = s.frame, None
+            if fr is None: continue
+            try:
+                img = mp.Image(image_format=mp.ImageFormat.SRGB, data=cv2.cvtColor(fr, cv2.COLOR_BGR2RGB))
+                s.ts = max(s.ts + 1, int(time.time() * 1000))
+                h = s.hl.detect_for_video(img, s.ts)
+                s.hand = h.hand_landmarks[0] if h.hand_landmarks else None
+                if s.fd:
+                    sh, sw = fr.shape[:2]
+                    out = []
+                    for d in s.fd.detect_for_video(img, s.ts).detections:
+                        b = d.bounding_box
+                        out.append((b.origin_x / sw, b.origin_y / sh, b.width / sw, b.height / sh,
+                                    [(k.x, k.y) for k in d.keypoints]))
+                    s.faces = out
+            except Exception as e:
+                print("vision error:", e)
+
+
+def draw_face(img, b, kps, t):
+    x, y, w, h = [int(v) for v in b]
+    x2, y2, L = x + w, y + h, max(14, w // 5)
+    for ax, ay, dx, dy in ((x, y, 1, 1), (x2, y, -1, 1), (x, y2, 1, -1), (x2, y2, -1, -1)):
+        cv2.line(img, (ax, ay), (ax + dx * L, ay), CY, 2, cv2.LINE_AA)
+        cv2.line(img, (ax, ay), (ax, ay + dy * L), CY, 2, cv2.LINE_AA)
+    sy = y + int((math.sin(t * 3) * 0.5 + 0.5) * h)
+    cv2.line(img, (x, sy), (x2, sy), GR, 1)
+    c = (x + w // 2, y + h // 2)
+    for i in range(3):
+        cv2.ellipse(img, c, (int(w * 0.78), int(h * 0.78)), 0, t * 90 + i * 120, t * 90 + i * 120 + 60, MG, 2, cv2.LINE_AA)
+    pts = [(int(a * W), int(b_ * H)) for a, b_ in kps[:3]]
+    if len(pts) == 3:
+        for p in pts[:2]:
+            cv2.circle(img, p, 9, MG, 1, cv2.LINE_AA)
+            cv2.line(img, (p[0] - 14, p[1]), (p[0] + 14, p[1]), MG, 1)
+            cv2.line(img, (p[0], p[1] - 14), (p[0], p[1] + 14), MG, 1)
+        cv2.line(img, pts[0], pts[1], CY, 1, cv2.LINE_AA)
+        cv2.line(img, pts[0], pts[2], CY, 1, cv2.LINE_AA)
+        cv2.line(img, pts[1], pts[2], CY, 1, cv2.LINE_AA)
+        cv2.circle(img, pts[2], 4, GR, -1)
+    txt(img, "TARGET LOCKED", x, max(52, y - 26), 0.5, MG, 1)
+    txt(img, f"ID-0427  {w}x{h}", x, max(66, y - 8), 0.4, CY)
+
+
+def draw_hand(img, pts, t):
+    for a, b in CONN: cv2.line(img, pts[a], pts[b], CY, 2, cv2.LINE_AA)
+    for p in pts: cv2.circle(img, p, 3, MG, -1)
+    px, py = pts[9]
+    r = int(math.dist(pts[0], pts[9]) * 0.6)
+    for i in range(3):
+        cv2.ellipse(img, (px, py), (r, r), 0, -t * 120 + i * 120, -t * 120 + i * 120 + 70, MG, 2, cv2.LINE_AA)
+    for i, (idx, name) in enumerate(TIPS.items()):
+        x, y = pts[idx]
+        cv2.circle(img, (x, y), 10, MG, 2, cv2.LINE_AA)
+        cv2.circle(img, (x, y), 4, GR, -1)
+        cv2.ellipse(img, (x, y), (18, 18), 0, t * 200 + i * 70, t * 200 + i * 70 + 100, CY, 2, cv2.LINE_AA)
+        cv2.line(img, (x + 8, y - 8), (x + 22, y - 26), CY, 1, cv2.LINE_AA)
+        txt(img, name, x + 24, y - 28, 0.4, CY)
+
+
+def count_fingers(pts):
+    n = sum(pts[t][1] < pts[p][1] for t, p in ((8, 6), (12, 10), (16, 14), (20, 18)))
+    return n + (math.dist(pts[4], pts[17]) > math.dist(pts[3], pts[17]) * 1.05)
 
 
 def main():
     cap = cv2.VideoCapture(0, cv2.CAP_DSHOW)
-    cap.set(3, 1280); cap.set(4, 720)
-    tracker = Tracker()
-    conn = CONN
+    cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))  # much faster on most webcams
+    cap.set(3, W); cap.set(4, H); cap.set(cv2.CAP_PROP_FPS, 30); cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+    vis = Vision()
+    vis.start()
     widgets = [SysW("SYS//MONITOR", 20, 60, 280, 175), ClockW("CHRONO", 20, 250, 280, 100),
                VolW("AUDIO//CTRL", 20, 365, 280, 110),
                BtnW("MEDIA//DECK", 20, 490, 280, 95,
@@ -396,25 +487,40 @@ def main():
     grid = np.zeros((H, W, 3), np.uint8)
     for gx in range(0, W, 80): cv2.line(grid, (gx, 0), (gx, H), (45, 30, 0), 1)
     for gy in range(0, H, 80): cv2.line(grid, (0, gy), (W, gy), (45, 30, 0), 1)
+    add_ov = cv2.add(grid, np.full((H, W, 3), (40, 20, 0), np.uint8))  # grid + tint, precomputed
+    scan = np.zeros((H, W, 3), np.uint8)
+    scan[::3] = 22                                                     # scanlines, precomputed
     cx = cy = 0.0
     pinch = was = False
     drag = press = None
     off = (0, 0)
     fs, t0, fps = False, time.time(), 0
-    toast = None
+    toast, fbox, lost = None, None, 0
     win = "CYBER HUD"
     cv2.namedWindow(win, cv2.WINDOW_NORMAL)
 
     while True:
-        ok, f = cap.read()
+        ok, raw = cap.read()
         if not ok: break
-        f = cv2.resize(cv2.flip(f, 1), (W, H))
-        f = cv2.add(cv2.addWeighted(f, 0.55, np.zeros_like(f), 0.45, 0), np.full_like(f, (40, 20, 0)))
-        f[::3] = (f[::3] * 0.75).astype(np.uint8)
-        f = cv2.add(f, grid)
+        raw = cv2.flip(raw, 1)
+        vis.submit(cv2.resize(raw, (640, 360)))
+        f = raw if raw.shape[:2] == (H, W) else cv2.resize(raw, (W, H))
+        f = cv2.subtract(cv2.add(cv2.convertScaleAbs(f, alpha=0.55), add_ov), scan)
+        now = time.time()
 
-        lm = tracker.process(f)
-        seen = False
+        faces = vis.faces
+        if faces:
+            fx, fy, fw, fh, kps = max(faces, key=lambda a: a[2] * a[3])
+            tgt = np.array([fx * W, fy * H, fw * W, fh * H])
+            fbox = tgt if fbox is None else fbox * 0.6 + tgt * 0.4
+            lost = 0
+            draw_face(f, fbox, kps, now)
+        else:
+            lost += 1
+            if lost > 20: fbox = None
+
+        lm = vis.hand
+        seen, pts, nf = False, None, 0
         if lm:
             seen = True
             pts = [(int(p.x * W), int(p.y * H)) for p in lm]
@@ -422,8 +528,7 @@ def main():
             r = math.dist(pts[4], pts[8]) / (math.dist(pts[0], pts[9]) + 1e-6)
             if r < 0.28: pinch = True
             elif r > 0.45: pinch = False
-            for a, b in conn: cv2.line(f, pts[a], pts[b], CY, 1, cv2.LINE_AA)
-            for p in pts: cv2.circle(f, p, 3, MG, -1)
+            nf = count_fingers(pts)
         else:
             pinch = False
         px, py = int(cx), int(cy)
@@ -449,19 +554,21 @@ def main():
 
         for w in widgets:
             w.draw(f, w is drag or (seen and w.hit(px, py)))
+        if seen: draw_hand(f, pts, now)
 
-        fps = fps * 0.9 + (1 / max(time.time() - t0, 1e-3)) * 0.1
-        t0 = time.time()
+        fps = fps * 0.9 + (1 / max(now - t0, 1e-3)) * 0.1
+        t0 = now
         cv2.rectangle(f, (0, 0), (W, 40), (30, 15, 0), -1)
         cv2.line(f, (0, 40), (W, 40), CY, 1)
         txt(f, "NEURAL-LINK // ONLINE", 20, 27, 0.7, CY, 2)
-        txt(f, f"FPS {fps:4.0f}   HAND: {'LOCKED' if seen else 'SEARCHING'}", W - 330, 27, 0.55, GR if seen else MG)
+        txt(f, f"FPS {fps:3.0f}  FACE: {'LOCKED' if fbox is not None else '---'}  "
+               f"HAND: {'LOCKED' if seen else '---'}  FINGERS: {nf}", W - 560, 27, 0.5, GR if seen else MG)
         if seen:
             c = MG if pinch else GR
             cv2.circle(f, (px, py), 16 if not pinch else 8, c, 2, cv2.LINE_AA)
             cv2.circle(f, (px, py), 3, c, -1)
 
-        if toast and time.time() - toast[1] < 3:
+        if toast and now - toast[1] < 3:
             txt(f, toast[0], W // 2 - 200, H - 20, 0.6, GR, 2)
         cv2.imshow(win, f)
         while ACTIONS:
@@ -477,6 +584,8 @@ def main():
         if k == ord("f"):
             fs = not fs
             cv2.setWindowProperty(win, cv2.WND_PROP_FULLSCREEN, cv2.WINDOW_FULLSCREEN if fs else cv2.WINDOW_NORMAL)
+    vis.alive = False
+    vis.ev.set()
     cap.release()
     cv2.destroyAllWindows()
 
